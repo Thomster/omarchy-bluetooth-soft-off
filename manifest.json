@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "bluetooth-soft-off",
+  "name": "Bluetooth Soft Off",
+  "version": "1.0.0",
+  "author": "Thomas",
+  "description": "Background service: when turning Bluetooth off would block a platform switch (e.g. ThinkPad tpacpi_bluetooth_sw) and make the adapter vanish, moves the block to the adapter itself so the bar's Bluetooth widget keeps working. No bar icon.",
+  "kinds": [
+    "service"
+  ],
+  "entryPoints": {
+    "service": "Service.qml"
+  }
+}

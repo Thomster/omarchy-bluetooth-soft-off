@@ -1,0 +1,140 @@
+#!/bin/bash
+#
+# omarchy-bluetooth-soft-off — keep "Bluetooth off" from making the adapter vanish.
+#
+# Omarchy turns Bluetooth off with `rfkill block bluetooth`, which blocks every
+# Bluetooth rfkill switch at once. On some laptops one of those switches is a
+# *platform* switch (e.g. ThinkPad `tpacpi_bluetooth_sw`) that cuts power to the
+# whole Bluetooth chip. The USB device disappears, BlueZ reports "No default
+# controller available", and the Omarchy bar hides its Bluetooth widget — so
+# there is no switch left to turn it back on with.
+#
+# This script moves the block to where it does no harm: it unblocks the platform
+# switch(es) and blocks the adapter's own `hciN` switch instead. Bluetooth stays
+# off, the adapter stays visible, and systemd-rfkill still persists the hciN
+# block across reboots. Turning Bluetooth on again (`rfkill unblock bluetooth`,
+# which is what Omarchy does) clears the hciN block as usual.
+#
+# Usage:
+#   omarchy-bluetooth-soft-off reconcile   Fix the current state once (default)
+#   omarchy-bluetooth-soft-off status      Print Bluetooth rfkill switches
+#
+# Exit codes for `reconcile`:
+#   0  nothing to do, or the block was moved to the adapter
+#   2  the adapter never came back after unblocking the platform switch, so
+#      the platform block was put back (Bluetooth stays off the old way) and
+#      that switch is left alone until something unblocks it
+#   3  another reconcile is already running
+
+set -u
+
+RFKILL_SYSFS=/sys/class/rfkill
+# How long to wait for the adapter to re-enumerate after the platform switch is
+# unblocked. A ThinkPad T490s needs roughly 1-2 s.
+APPEAR_TIMEOUT=${BT_SOFT_OFF_APPEAR_TIMEOUT:-10}
+# How long the adapter must stay present and blocked before we call it done.
+# Covers the old hciN lingering briefly before the USB disconnect lands.
+SETTLE_SECONDS=${BT_SOFT_OFF_SETTLE_SECONDS:-2}
+
+STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}/omarchy/bluetooth-soft-off"
+
+log() { echo "omarchy-bluetooth-soft-off: $*" >&2; }
+
+# Prints "<idx> <name> <soft> <hard>" for each Bluetooth rfkill switch.
+bt_switches() {
+  local dir idx
+  for dir in "$RFKILL_SYSFS"/rfkill*; do
+    [[ -r $dir/type ]] || continue
+    [[ $(<"$dir/type") == bluetooth ]] || continue
+    idx=${dir##*/rfkill}
+    echo "$idx $(<"$dir/name") $(<"$dir/soft") $(<"$dir/hard")"
+  done
+}
+
+is_adapter() { [[ $1 == hci* ]]; }
+
+# The marker records that we gave up on a platform switch, so we don't fight
+# our own re-block in a loop. Named after the switch, not its index: indices
+# are not stable across reboots or re-plugs.
+marker() { echo "$STATE_DIR/gave-up-$1"; }
+
+move_block_to_adapter() {
+  local platform_idx=$1 platform_name=$2
+  local deadline=$((SECONDS + APPEAR_TIMEOUT))
+  local settled_since=-1 idx name soft hard present
+
+  log "platform switch $platform_name blocked; moving the block to the adapter"
+  rfkill unblock "$platform_idx" || return 1
+
+  while ((SECONDS < deadline)); do
+    present=0
+    while read -r idx name soft hard; do
+      is_adapter "$name" || continue
+      present=1
+      if [[ $soft == 0 ]]; then
+        rfkill block "$idx" && log "blocked $name"
+        settled_since=-1
+      fi
+    done < <(bt_switches)
+
+    if ((present)); then
+      ((settled_since < 0)) && settled_since=$SECONDS
+      ((SECONDS - settled_since >= SETTLE_SECONDS)) && return 0
+    else
+      settled_since=-1
+    fi
+    sleep 0.25
+  done
+
+  ((settled_since >= 0)) && return 0
+
+  # The adapter never showed up. Respect the original intent (off) by putting
+  # the platform block back, and leave this switch alone until it's unblocked.
+  log "no adapter appeared within ${APPEAR_TIMEOUT}s; restoring the block on $platform_name"
+  mkdir -p "$STATE_DIR" && : > "$(marker "$platform_name")"
+  rfkill block "$platform_idx"
+  return 2
+}
+
+reconcile() {
+  mkdir -p "$STATE_DIR"
+  exec 9>"$STATE_DIR/lock"
+  flock -n 9 || return 3
+
+  local idx name soft hard rc=0 result
+  while read -r idx name soft hard; do
+    is_adapter "$name" && continue
+
+    if [[ $soft == 0 ]]; then
+      rm -f "$(marker "$name")"
+      continue
+    fi
+
+    # Hard-blocked (physical kill switch) or already given up: leave it.
+    [[ $hard == 1 ]] && continue
+    [[ -e $(marker "$name") ]] && continue
+
+    move_block_to_adapter "$idx" "$name"
+    result=$?
+    ((result > rc)) && rc=$result
+  done < <(bt_switches)
+
+  return "$rc"
+}
+
+case "${1:-reconcile}" in
+  reconcile) reconcile ;;
+  status)
+    printf '%-4s %-24s %-5s %s\n' IDX NAME SOFT HARD
+    bt_switches | while read -r idx name soft hard; do
+      printf '%-4s %-24s %-5s %s\n' "$idx" "$name" "$soft" "$hard"
+    done
+    ;;
+  -h|--help)
+    sed -n '3,30p' "$0" | sed 's/^# \{0,1\}//'
+    ;;
+  *)
+    echo "Usage: omarchy-bluetooth-soft-off [reconcile|status|--help]" >&2
+    exit 1
+    ;;
+esac
