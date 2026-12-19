@@ -144,6 +144,10 @@ Pairs with my other Omarchy fixes for the T490s:
 [omarchy-thunderbolt-pcie-fix](https://github.com/Thomster/omarchy-thunderbolt-pcie-fix)
 (dock USB/Ethernet) — but neither depends on the other.
 
+## Changelog
+
+Current version: **1.0.0**. See [CHANGELOG.md](CHANGELOG.md).
+
 ## How this came to be
 
 This is a personal fix for my own Omarchy setup, built with the help of
